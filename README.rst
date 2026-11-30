@@ -1350,6 +1350,14 @@ DK IMU evaluation
 -----------------
 See `IMU evaluation <Docs/IMU_EVALUATION.md>`_ for UART capture, plots and statistics.
 
-IMU evaluation saves an interactive motion.html for practice runs, plus
+IMU evaluation saves motion.html for practice runs: eight separate
+before/after-calibration plots (X, Y, Z and magnitude for angular velocity and
+acceleration) with per-plot Copy PNG / Save PNG buttons for reports. It also saves
 sampling-rate.png and statistics.json beside the CSV. See the evaluation guide
 for Python dependencies and Matplotlib controls.
+
+Add ``--ictus`` to also write ``ictus.html`` and 300 dpi ``ictus-gyro-magnitude.png`` and
+``ictus-linear-accel-magnitude.png``. They show only practice-mode (416 Hz) samples:
+uncalibrated gyro magnitude and calibrated linear-acceleration magnitude, with gaps
+elsewhere (and before calibration for linear acceleration), for checking that motion
+peaks coincide with ictus.

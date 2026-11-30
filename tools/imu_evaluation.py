@@ -76,46 +76,147 @@ def add_controls(fig, traces):
     fig.trace_controls = checks  # Keep the widget alive throughout the GUI event loop.
 
 
-def save_motion_html(path, t, data, calibrating, thresholds):
-    """Embed all practice traces and Plotly itself for offline use."""
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
+PLOT_W, PLOT_H, EXPORT_SCALE = 640, 420, 4
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>@TITLE@</title>
+<style>
+body{font-family:Arial,Helvetica,sans-serif;margin:24px;background:#f4f4f4;color:#222}
+h1{font-size:22px} h2{font-size:18px;margin:28px 0 8px} p.note{max-width:900px;color:#444}
+.grid{display:flex;flex-wrap:wrap;gap:16px}
+.card{background:#fff;border:1px solid #ccc;padding:8px;width:@W@px}
+.plot{width:@W@px;height:@H@px}
+.bar{display:flex;gap:8px;align-items:center;margin-top:4px;font-size:13px}
+button{font:inherit;padding:3px 10px;cursor:pointer} .msg{color:#060}
+</style><script>@PLOTLYJS@</script></head><body>
+<h1>@TITLE@</h1>
+<p class="note">@NOTE@ Each panel is an independent figure with a white background and no
+title, ready to paste into a report. <b>Copy PNG</b> places a @PX@&times;@PY@ px image on the
+clipboard (falls back to a download if the browser blocks clipboard access); <b>Save PNG</b>
+downloads it. Zoom for exploration; export uses the current view.</p>
+<div id="root"></div>
+<script>
+const W=@W@,H=@H@,S=@S@,GROUPS=@DATA@;
+const font={family:"Arial, Helvetica, sans-serif",size:14,color:"black"};
+const ax={showline:true,mirror:true,linecolor:"black",linewidth:1,ticks:"outside",
+  showgrid:true,gridcolor:"#e3e3e3",zeroline:false,automargin:true,autorange:true};
+const root=document.getElementById("root");
+for(const g of GROUPS){
+  const h=document.createElement("h2");h.textContent=g.title+" ("+g.unit+")";root.append(h);
+  const grid=document.createElement("div");grid.className="grid";root.append(grid);
+  for(const p of g.plots){
+    const card=document.createElement("div");card.className="card";
+    card.innerHTML='<div class="plot" id="'+p.id+'"></div><div class="bar">'+
+      '<button data-act="copy">Copy PNG</button><button data-act="save">Save PNG</button>'+
+      '<span class="msg"></span></div>';
+    grid.append(card);
+    const traces=p.traces.map(([name,y,color])=>({type:"scattergl",mode:"lines",x:g.t,y,name,
+      line:{color,width:1.2}}));
+    const shapes=g.spans.map(([a,b])=>({type:"rect",xref:"x",yref:"paper",x0:a,x1:b,y0:0,y1:1,
+      fillcolor:"gray",opacity:.15,line:{width:0},layer:"below"}));
+    Plotly.newPlot(p.id,traces,{width:W,height:H,font,paper_bgcolor:"white",plot_bgcolor:"white",
+      margin:{l:70,r:20,t:20,b:60},shapes,
+      xaxis:{...ax,title:{text:"Time (s)",standoff:8}},
+      yaxis:{...ax,title:{text:p.ylabel,standoff:8}},
+      showlegend:traces.length>1,legend:{x:.99,y:.99,xanchor:"right",yanchor:"top",bgcolor:"rgba(255,255,255,.85)",
+        bordercolor:"black",borderwidth:1,font:{size:12}}},
+      {scrollZoom:true,displaylogo:false,responsive:false});
+    card.querySelector('[data-act="copy"]').onclick=e=>copyPlot(p.id,e.target);
+    card.querySelector('[data-act="save"]').onclick=()=>savePlot(p.id);
+  }
+}
+const png=id=>Plotly.toImage(document.getElementById(id),{format:"png",width:W,height:H,scale:S});
+async function savePlot(id){const a=document.createElement("a");a.href=await png(id);
+  a.download=id+".png";a.click();}
+async function copyPlot(id,btn){
+  const note=btn.parentNode.querySelector(".msg");
+  try{const blob=await (await fetch(await png(id))).blob();
+    await navigator.clipboard.write([new ClipboardItem({"image/png":blob})]);
+    note.textContent="Copied";}
+  catch(e){await savePlot(id);note.textContent="Clipboard unavailable; downloaded";}
+  setTimeout(()=>note.textContent="",3000);}
+</script></body></html>"""
 
-    figure = make_subplots(rows=2, cols=2, shared_xaxes="all",
-                           subplot_titles=("Gyroscope axes", "Acceleration axes",
-                                           "Angular speed", "Acceleration magnitude"))
-    for col, unit in enumerate(("deg/s", "mg"), start=1):
-        for source, offset in (("Raw", 0), ("Corrected", 6)):
-            start = offset + 3 * (col - 1)
-            xyz = data[:, start:start + 3]
-            for index, axis in enumerate("XYZ"):
-                name = f"{source} {axis}"
-                figure.add_trace(go.Scattergl(x=t, y=xyz[:, index], name=name,
-                    mode="lines", legendgroup=name, showlegend=col == 1,
-                    line=dict(color=("#0072B2", "#D55E00", "#009E73")[index],
-                              dash="solid" if source == "Raw" else "dot")),
-                    row=1, col=col)
-            name = f"{source} magnitude"
-            figure.add_trace(go.Scattergl(x=t, y=np.linalg.norm(xyz, axis=1),
-                name=name, mode="lines", legendgroup=name, showlegend=col == 1,
-                line=dict(color="#555555" if source == "Raw" else "#0072B2")),
-                row=2, col=col)
-        for row in (1, 2):
-            figure.update_yaxes(title_text=unit, row=row, col=col)
-        figure.update_xaxes(title_text="Device time (s)", row=2, col=col)
-    for value, label in thresholds:
-        figure.add_trace(go.Scatter(x=[t[0], t[-1]], y=[value, value], mode="lines",
-                                    name=label, line=dict(dash="dash")), row=2, col=1)
+
+def write_plot_page(path, title, note, groups, plotlyjs=None):
+    """Write a standalone page of individually exportable plots, Plotly.js embedded.
+
+    groups: [{title, unit, t, spans, plots: [{id, ylabel, traces: [[name, y, color]]}]}].
+    Plotly.js comes from the plotly package unless plotlyjs (source text) is given.
+    """
+    if plotlyjs is None:
+        from plotly.offline import get_plotlyjs
+        plotlyjs = get_plotlyjs()
+    page = (PAGE.replace("@PLOTLYJS@", "@@JS@@").replace("@TITLE@", title)
+            .replace("@NOTE@", note).replace("@W@", str(PLOT_W))
+            .replace("@H@", str(PLOT_H)).replace("@S@", str(EXPORT_SCALE))
+            .replace("@PX@", str(PLOT_W * EXPORT_SCALE)).replace("@PY@", str(PLOT_H * EXPORT_SCALE))
+            .replace("@DATA@", json.dumps(groups, separators=(",", ":")))
+            .replace("@@JS@@", plotlyjs.replace("</script", r"<\/script")))
+    Path(path).write_text(page, encoding="utf-8")
+
+
+def clean(values, digits=3):
+    return [None if not np.isfinite(v) else round(float(v), digits) for v in values]
+
+
+def save_motion_html(path, t, data, calibrating, thresholds=(), plotlyjs=None):
+    """One standalone raw-vs-corrected plot per axis and magnitude.
+
+    Sensitivity thresholds are not drawn.
+    """
     changes = np.diff(calibrating.astype(int), prepend=0, append=0)
-    for first, stop in zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1)):
-        figure.add_vrect(x0=t[first], x1=t[min(stop, len(t)-1)], fillcolor="gray",
-                         opacity=.13, line_width=0, layer="below", row="all", col="all")
-    figure.update_layout(title="IMU motion", height=800, template="plotly_white")
-    figure.write_html(str(path), include_plotlyjs=True, auto_open=False,
-                      config={"scrollZoom": True, "displaylogo": False})
+    spans = [[float(t[a]), float(t[min(b, len(t) - 1)])]
+             for a, b in zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1))]
+    groups = []
+    for title, key, unit, col in (("Angular velocity", "gyro", "deg/s", 0),
+                                  ("Acceleration", "accel", "mg", 3)):
+        raw, corrected = data[:, col:col + 3], data[:, 6 + col:9 + col]
+        series = [(f"{a}-axis", a.lower(), raw[:, i], corrected[:, i]) for i, a in enumerate("XYZ")]
+        series.append(("magnitude", "magnitude", np.linalg.norm(raw, axis=1),
+                       np.linalg.norm(corrected, axis=1)))
+        groups.append(dict(title=title, unit=unit, t=clean(t, 4), spans=spans, plots=[
+            dict(id=f"{key}-{ident}", ylabel=f"{title} {label} ({unit})",
+                 traces=[["Before calibration", clean(before), "#555555"],
+                         ["After calibration", clean(after), "#D55E00"]])
+            for label, ident, before, after in series]))
+    write_plot_page(path, "IMU motion: raw vs. calibration-corrected",
+                    "Gray bands mark samples awaiting calibration, where no corrected value exists.",
+                    groups, plotlyjs)
 
 
-def analyze(path, png=False):
+def ictus_series(t, data, active):
+    """Practice-mode (416 Hz) magnitudes: uncalibrated gyro, calibrated linear acceleration.
+
+    Samples outside practice mode are NaN, so plots leave gaps instead of joining segments.
+    Linear acceleration exists only after calibration, so earlier samples are also gaps.
+    """
+    gyro = np.where(active, np.linalg.norm(data[:, 0:3], axis=1), np.nan)
+    linear = np.where(active, np.linalg.norm(data[:, 9:12], axis=1), np.nan)
+    return [("gyro-magnitude", "Uncalibrated angular speed (deg/s)", "Angular speed (deg/s)", gyro),
+            ("linear-accel-magnitude", "Linear acceleration magnitude (mg)",
+             "Linear acceleration magnitude (mg)", linear)]
+
+
+def save_ictus(folder, t, data, active, plotlyjs=None):
+    """Report plots for checking that motion peaks coincide with ictus: HTML and 300 dpi PNG."""
+    from matplotlib.figure import Figure
+    series = ictus_series(t, data, active)
+    write_plot_page(folder / "ictus.html", "Ictus evaluation: practice-mode motion magnitude",
+                    "Only practice-mode samples are shown; other intervals are gaps.",
+                    [dict(title="Practice-mode motion", unit="deg/s, mg", t=clean(t, 4), spans=[],
+                          plots=[dict(id=ident, ylabel=label, traces=[[label, clean(y), "#0072B2"]])
+                                 for ident, _, label, y in series])], plotlyjs)
+    for ident, _, label, y in series:
+        fig = Figure(figsize=(6.4, 3.2), dpi=300)
+        ax = fig.subplots()
+        ax.plot(t, y, color="#0072B2", lw=.6)
+        ax.set(xlabel="Time (s)", ylabel=label)
+        ax.margins(x=0)
+        ax.grid(color="#e3e3e3", lw=.5)
+        fig.tight_layout()
+        fig.savefig(folder / f"ictus-{ident}.png")
+
+
+def analyze(path, png=False, ictus=False):
     import matplotlib
     if png:
         matplotlib.use("Agg")
@@ -195,6 +296,8 @@ def analyze(path, png=False):
             axes[2,j].set(xlabel="Time (s)",ylabel=unit,title=group+" magnitude")
         thresholds = [(22,"Gentle"),(30,"Balanced"),(40,"Deliberate")]
         save_motion_html(path.parent/"motion.html", t, data, active & ~valid, thresholds)
+        if ictus:
+            save_ictus(path.parent, t, data, active)
         for value,label in thresholds:
             threshold = axes[2,0].axhline(value,ls=":",lw=.8,label=label)
             traces.append((threshold, (label,)))
@@ -221,6 +324,9 @@ if __name__ == "__main__":
     parser.add_argument("--out",type=Path)
     parser.add_argument("--seconds",type=float,default=180)
     parser.add_argument("--png", action="store_true", help="Write PNG files instead of opening interactive windows")
+    parser.add_argument("--ictus", action="store_true",
+                        help="Also write practice-mode (416 Hz) uncalibrated gyro magnitude and "
+                             "linear acceleration magnitude plots (ictus.html, ictus-*.png)")
     args = parser.parse_args()
     if args.port:
         if not args.out or not args.seconds > 0:
@@ -230,4 +336,4 @@ if __name__ == "__main__":
         capture(args.port,args.seconds,path)
     else:
         path = args.analyze
-    analyze(path, png=args.png)
+    analyze(path, png=args.png, ictus=args.ictus)
