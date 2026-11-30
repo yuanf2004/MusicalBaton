@@ -25,7 +25,7 @@ assert "Musical Baton" in dt.root.props["model"].to_string()
 gpio = dt.label2node["gpio0"]
 reserved = nums(gpio, "gpio-reserved-ranges")
 assert reserved == [0, 2, 18, 1]
-for alias, port, pin, flags in [("baton-button", "gpio0", 19, 17), ("rgb-red-led", "gpio1", 0, 1), ("rgb-green-led", "gpio0", 23, 1), ("rgb-blue-led", "gpio0", 25, 1)]:
+for alias, port, pin, flags in [("baton-button", "gpio0", 19, 17), ("rgb-red-led", "gpio1", 0, 1), ("rgb-blue-led", "gpio0", 25, 1)]:
     value = nums(dt.alias2node[alias], "gpios")
     assert value == [dt.label2node[port].props["phandle"].to_num(), pin, flags], (alias, value)
     if port == "gpio0":
@@ -39,6 +39,11 @@ i2c_pins = [v & 0x1ff for v in nums(dt.label2node["baton_i2c0_default"].nodes["g
 pwm_pins = [v & 0x1ff for v in nums(dt.label2node["baton_pwm0_default"].nodes["group1"], "psels")]
 assert i2c_pins == [27, 26] and pwm_pins == [6]
 assert nums(dt.alias2node["ble-led"], "pwms")[1:] == [0, 1000000, 0]
+green = dt.label2node["baton_pwm0_default"].nodes["group2"]
+assert [v & 0x1ff for v in nums(green, "psels")] == [23]
+assert "nordic,invert" in green.props
+assert nums(dt.alias2node["rgb-green-led"], "pwms") == [dt.label2node["pwm0"].props["phandle"].to_num(), 1, 1000000, 1]
+assert nums(dt.get_node("/zephyr,user"), "charge-status-gpios") == [gpio.props["phandle"].to_num(), 20, 17]
 for label in ["qspi", "spi0", "spi1", "spi2", "spi3", "uart0", "uart1", "nfct", "pwm_led0", "led0", "led1", "led2", "led3", "button0", "button1", "button2", "button3"]:
     assert dt.label2node[label].props["status"].to_string() == "disabled", label
 assert "gpio-as-nreset" in dt.label2node["uicr"].props

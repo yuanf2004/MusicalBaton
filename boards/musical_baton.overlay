@@ -35,6 +35,11 @@
 		compatible = "pwm-leds";
 
 		/* The separate BLE LED has its cathode connected to ground. */
+		rgb_green_led: green_led {
+			pwms = <&pwm0 1 PWM_MSEC(1) PWM_POLARITY_INVERTED>;
+			label = "Battery green";
+		};
+
 		ble_led: ble_led {
 			pwms = <&pwm0 0 PWM_MSEC(1) PWM_POLARITY_NORMAL>;
 			label = "Bluetooth status LED";
@@ -48,11 +53,6 @@
 		rgb_red_led: rgb_red_led {
 			gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
 			label = "RGB red";
-		};
-
-		rgb_green_led: rgb_green_led {
-			gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
-			label = "RGB green";
 		};
 
 		rgb_blue_led: rgb_blue_led {
@@ -76,11 +76,15 @@
 		group1 {
 			psels = <NRF_PSEL(PWM_OUT0, 0, 6)>;
 		};
+		group2 {
+			psels = <NRF_PSEL(PWM_OUT1, 0, 23)>;
+			nordic,invert;
+		};
 	};
 
 	baton_pwm0_sleep: baton_pwm0_sleep {
 		group1 {
-			psels = <NRF_PSEL(PWM_OUT0, 0, 6)>;
+			psels = <NRF_PSEL(PWM_OUT0, 0, 6)>, <NRF_PSEL(PWM_OUT1, 0, 23)>;
 			low-power-enable;
 		};
 	};

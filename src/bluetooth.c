@@ -48,6 +48,36 @@ static struct bt_uuid_128 device_name_uuid = BT_UUID_INIT_128(
 static atomic_t conducting_sensitivity;
 static struct bt_uuid_128 practice_uuid = BT_UUID_INIT_128(
     BT_UUID_128_ENCODE(0x12345678, 0x1234, 0x5678, 0x1234, 0x56789abcdef5));
+/* A read samples the baton clock and the last submitted packet in each stream. */
+static struct bt_uuid_128 timing_uuid = BT_UUID_INIT_128(
+    BT_UUID_128_ENCODE(0x12345678, 0x1234, 0x5678, 0x1234, 0x56789abcdef6));
+static struct k_spinlock timing_lock;
+static struct bt_uuid_128 detector_timing_uuid = BT_UUID_INIT_128(
+    BT_UUID_128_ENCODE(0x12345678, 0x1234, 0x5678, 0x1234, 0x56789abcdef7));
+static uint8_t timing_snapshot[20] = {1};
+
+static void remember_submission(bool beat, uint16_t sequence, uint32_t submitted_ms, uint64_t detector_ns)
+{
+    size_t index = beat ? 6 : 12;
+    k_spinlock_key_t key = k_spin_lock(&timing_lock);
+    timing_snapshot[1] |= beat ? 1 : 2;
+    sys_put_le16(sequence, &timing_snapshot[index]);
+    sys_put_le32(submitted_ms, &timing_snapshot[index + 2]);
+    if (beat) { sys_put_le16(MIN(detector_ns / 100, UINT16_MAX), &timing_snapshot[18]); }
+    k_spin_unlock(&timing_lock, key);
+}
+
+static ssize_t read_timing(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                           void *buf, uint16_t len, uint16_t offset)
+{
+    uint8_t snapshot[sizeof(timing_snapshot)];
+    k_spinlock_key_t key = k_spin_lock(&timing_lock);
+    memcpy(snapshot, timing_snapshot, sizeof(snapshot));
+    sys_put_le32(k_uptime_get_32(), &snapshot[2]);
+    k_spin_unlock(&timing_lock, key);
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, snapshot, bt_uuid_cmp(attr->uuid, &timing_uuid.uuid) == 0 ? 18 : sizeof(snapshot));
+}
+
 static ssize_t read_practice(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                             void *buf, uint16_t len, uint16_t offset)
 {
@@ -243,7 +273,11 @@ BT_GATT_SERVICE_DEFINE(
     BT_GATT_CHARACTERISTIC(&practice_uuid.uuid,
         BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
         BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
-        read_practice, write_practice, NULL)
+        read_practice, write_practice, NULL),
+    BT_GATT_CHARACTERISTIC(&timing_uuid.uuid, BT_GATT_CHRC_READ, BT_GATT_PERM_READ,
+        read_timing, NULL, NULL),
+    BT_GATT_CHARACTERISTIC(&detector_timing_uuid.uuid, BT_GATT_CHRC_READ, BT_GATT_PERM_READ,
+        read_timing, NULL, NULL)
 );
 
 /* Shared baton type identifier stays constant when a device is renamed.
@@ -574,8 +608,12 @@ int bluetooth_publish(const struct bluetooth_motion_sample *sample)
 		     &motion_packet[18]);
 
 	if (notifications_enabled) {
+		uint32_t submitted_ms = k_uptime_get_32();
 		ret = bt_gatt_notify(NULL, &motion_service.attrs[2],
 				     motion_packet, sizeof(motion_packet));
+		if (ret == 0) {
+			remember_submission(false, sys_get_le16(&motion_packet[2]), submitted_ms, 0);
+		}
 	}
 
 	k_mutex_unlock(&motion_packet_mutex);
@@ -583,7 +621,7 @@ int bluetooth_publish(const struct bluetooth_motion_sample *sample)
 }
 
 int bluetooth_publish_beat(uint32_t timestamp_ms, uint16_t bpm_tenths,
-			   uint8_t strength)
+			   uint8_t strength, uint64_t detector_ns)
 {
 	uint8_t packet[12] = {1, 1};
 	sys_put_le16(beat_sequence++, &packet[2]);
@@ -605,7 +643,11 @@ int bluetooth_publish_beat(uint32_t timestamp_ms, uint16_t bpm_tenths,
 	}
 	int ret = 0;
 	if (bt_gatt_is_subscribed(conn, &motion_service.attrs[5], BT_GATT_CCC_NOTIFY)) {
+		uint32_t submitted_ms = k_uptime_get_32();
 		ret = bt_gatt_notify(conn, &motion_service.attrs[5], packet, sizeof(packet));
+		if (ret == 0) {
+			remember_submission(true, sys_get_le16(&packet[2]), submitted_ms, detector_ns);
+		}
 	}
 	bt_conn_unref(conn);
 	return ret;

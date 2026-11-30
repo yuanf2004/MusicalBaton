@@ -1224,8 +1224,7 @@ The generated firmware is build-lsm6dsox-pcb/zephyr/zephyr.hex.
 The PCB build passes compilation; it has not been flashed or electrically
 validated here. First verify the button/advertising LED, phone connection,
 calibration and beat playback, then disconnect/reconnect and power consumption.
-Battery RGB and battery-sense wiring are mapped but this does not implement
-battery-level measurement or reporting.
+The PCB battery divider and RGB indicator support the battery reporting described below.
 
 PCB build audit and Programmer workflow
 --------------------------------------
@@ -1328,3 +1327,57 @@ The PCB layout has five test points in a line, in this order: BAT+1, BQ_OUT1,
 toward the USB-C connector. Use these pads rather than probing tiny USB pins.
 These checks do not establish that the assembled PCB has passed electrical or
 functional validation.
+
+BLE notification transfer timing
+--------------------------------
+The optional read-only characteristic ending in ``def6`` returns an 18-byte
+little-endian snapshot. Byte 0 is version 1. Byte 1 marks valid beat (bit 0)
+and motion (bit 1) entries. Bytes 2–5 contain baton uptime at read handling.
+Each entry (beat at byte 6, motion at byte 12) contains a 16-bit sequence and
+32-bit uptime in milliseconds sampled immediately before a successful
+notification submission. The phone can correlate these with received packets
+and bracket the clock offset using its read request and response times.
+
+Five-tap hardware check
+-----------------------
+Tap the button five times and pause for the 600 ms click window. On the PCB
+the battery RGB flashes green three times when all checks pass or red three
+times on failure, then resumes the previous indication. Results also appear
+on RTT (PCB) or the serial console (DK). No phone connection is required.
+
+The check reads the IMU identity and waits for a fresh accelerometer and
+gyroscope sample, temporarily waking powered-down channels and restoring their
+settings afterward. It checks Bluetooth initialization/readiness. On the PCB
+it also reads the charger status input and checks that the battery-sense ADC
+reports 2500–4350 mV after accounting for the divider. This broad diagnostic
+window measures voltage plausibility. Confirming physical cell presence under
+USB power, charging current, RF range, sensor accuracy and visible LED output
+requires hardware observation. The DK skips the unmapped power signals and
+uses the console for its result. Two taps recalibrate, three toggle Bluetooth,
+a half-second hold requests practice, and a ten-second hold reboots.
+
+The PCB reads its battery voltage at startup and every ten seconds. A valid
+reading drives the steady RGB indicator: green at 70% or higher, yellow from
+30% to below 70%, red below 30%. The latest estimate is also available through
+the standard BLE Battery Service. During active charging, the green LED fades in and out over three seconds.
+The firmware checks the active-low charger status every second. When charging
+finishes or USB is unplugged, the indicator returns to the battery-level color
+(or off for an invalid voltage reading). Five taps briefly override either
+display for the three diagnostic flashes, then the current indication resumes.
+
+Practice telemetry and calibration
+---------------------------------
+Production firmware sends motion notifications only during calibrated practice.
+Local IMU sampling still runs for calibration. On each transition to calibrated
+practice the Bluetooth indicator flashes in its fixed color and the battery RGB
+flashes blue three times. They then resume their current status displays.
+
+Read-only def7 returns the def6 snapshot plus a little-endian uint16 measuring
+the beat-producing conducting_process call in 0.1 microsecond units, with
+65535 indicating overflow. The cycle count excludes sensor fetch, calibration
+feedback and notification submission. def6 retains its 18-byte payload.
+
+PCB Battery Service (180F) also exposes a read/notify characteristic ending
+in def8. Its one-byte value is 1 while the charger asserts CHG, 0 while
+inactive, and 255 if unavailable. A change is sent to subscribed phones on
+the next charger poll (about one second), independently of the voltage estimate.

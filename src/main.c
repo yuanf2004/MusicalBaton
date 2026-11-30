@@ -12,6 +12,9 @@
 #include "led.h"
 #include "sensor.h"
 #include "practice.h"
+#include <zephyr/timing/timing.h>
+#include "hardware_check.h"
+#include "battery.h"
 
 /* 1 / 416 Hz, rounded to the nearest whole microsecond. */
 #define SENSOR_POLL_INTERVAL_US 2404
@@ -69,6 +72,7 @@ int main(void)
     bool was_practicing = false;
 	struct conducting_detector detector;
 	conducting_reset(&detector);
+	timing_init();
 
 	ret = led_init();
 	if (ret < 0) {
@@ -93,9 +97,9 @@ int main(void)
 		return 0;
 	}
 
-	ret = bluetooth_init();
-	if (ret < 0) {
-		return 0;
+	int bluetooth_status = bluetooth_init();
+	if (bluetooth_status < 0) {
+		printk("Bluetooth unavailable; button diagnostics remain available\n");
 	}
 
 	printk("Triple-press to toggle Bluetooth\n");
@@ -105,6 +109,7 @@ int main(void)
 	next_diagnostic_ms = next_ble_ms;
 
 	while (1) {
+		battery_poll();
 		/* Use a fresh deadline each cycle; do not catch up in bursts. */
 		int64_t cycle_start_us = k_ticks_to_us_floor64(k_uptime_ticks());
 		int64_t cycle_start_ms = cycle_start_us / 1000;
@@ -141,6 +146,8 @@ int main(void)
 					conducting_set_sensitivity(&detector,
 						bluetooth_conducting_sensitivity());
 					printk("Recalibration requested: hold still for one second\n");
+				} else if (event.click_count == 5) {
+					run_hardware_check(bluetooth_status);
 				} else if (event.click_count == 3) {
 					printk("Triple-click detected\n");
 
@@ -165,6 +172,7 @@ int main(void)
 #endif
         if (practicing != was_practicing) {
             conducting_reset(&detector);
+            if (practicing) { timing_start(); } else { timing_stop(); }
             was_practicing = practicing;
         }
         if (!practicing) {
@@ -183,11 +191,13 @@ int main(void)
 		bool was_calibrated = detector.calibrated;
 		conducting_set_sensitivity(&detector, bluetooth_conducting_sensitivity());
 		struct conducting_beat beat;
+		timing_t started = timing_counter_get();
 		bool have_beat = conducting_process(&detector, &sample, &beat);
+		timing_t ended = timing_counter_get();
         practice_set_calibrated(detector.calibrated);
 		if (have_beat) {
 			ret = bluetooth_publish_beat(beat.timestamp_ms, beat.bpm_tenths,
-						     beat.strength);
+						     beat.strength, timing_cycles_to_ns(timing_cycles_get(&started, &ended)));
 			if (ret < 0) {
 				printk("Bluetooth beat notification failed: %d\n", ret);
 			}
@@ -196,7 +206,7 @@ int main(void)
 		/* Gate on cycle start so fetch jitter cannot skip alternate samples.
 		 * Never retry a failed notification or catch up missed deadlines.
 		 */
-		if (bluetooth_is_active() && cycle_start_ms >= next_ble_ms) {
+		if (detector.calibrated && bluetooth_is_active() && cycle_start_ms >= next_ble_ms) {
 			next_ble_ms = cycle_start_ms + BLE_PUBLISH_INTERVAL_MS;
 			const struct bluetooth_motion_sample motion_sample = {
 				.timestamp_ms = sample.timestamp_ms,
@@ -222,6 +232,9 @@ int main(void)
 			printk("BEAT: t=%u detected=%u strength=%u BPM=%u.%u\n",
 			       beat.timestamp_ms, beat.detected_ms, beat.strength,
 			       beat.bpm_tenths / 10, beat.bpm_tenths % 10);
+		}
+		if (detector.calibrated && !was_calibrated && bluetooth_is_connected()) {
+			led_flash_calibration();
 		}
 		if (detector.calibrated != was_calibrated) {
 			printk(detector.calibrated ? "Beat detector calibrated\n" :

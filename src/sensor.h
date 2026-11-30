@@ -27,6 +27,9 @@ struct motion_sample {
  */
 int sensor_init(void);
 
+/* Main-thread I2C identity and fresh six-axis data check. */
+int sensor_check_hardware(void);
+
 /* Fetch all six axes and timestamp acquisition. Call from the main thread.
  * Returns 0 or a negative error; leaves the sample unchanged on failure.
  */

@@ -44,6 +44,6 @@ int bluetooth_publish(const struct bluetooth_motion_sample *sample);
  * strength (0..100), reserved=0. UUID ends in def2, under the motion service.
  */
 int bluetooth_publish_beat(uint32_t timestamp_ms, uint16_t bpm_tenths,
-			   uint8_t strength);
+			   uint8_t strength, uint64_t detector_ns);
 
 #endif

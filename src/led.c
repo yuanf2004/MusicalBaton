@@ -26,8 +26,7 @@ static const struct pwm_dt_spec bluetooth_led =
 #define HAS_BATTERY_RGB 1
 static const struct gpio_dt_spec rgb_red_led =
 	GPIO_DT_SPEC_GET(DT_ALIAS(rgb_red_led), gpios);
-static const struct gpio_dt_spec rgb_green_led =
-	GPIO_DT_SPEC_GET(DT_ALIAS(rgb_green_led), gpios);
+static const struct pwm_dt_spec rgb_green_led = PWM_DT_SPEC_GET(DT_ALIAS(rgb_green_led));
 static const struct gpio_dt_spec rgb_blue_led =
 	GPIO_DT_SPEC_GET(DT_ALIAS(rgb_blue_led), gpios);
 #else
@@ -39,6 +38,7 @@ static uint8_t fade_step;
 static bool fade_up;
 static bool initialized;
 static bool transition_flashing;
+static bool calibration_flashing;
 static uint8_t transition_phase;
 static K_MUTEX_DEFINE(led_mutex);
 
@@ -110,13 +110,17 @@ static void bluetooth_led_handler(struct k_work *work)
 
 	if (initialized && transition_flashing) {
 		transition_phase++;
-		if (transition_phase < TRANSITION_FLASH_PHASES) {
+		if (calibration_flashing && transition_phase <= TRANSITION_FLASH_PHASES) {
+			set_bluetooth_brightness(transition_phase % 2U ? FADE_STEPS : 0U);
+			k_work_reschedule(&bluetooth_led_work, K_MSEC(160));
+		} else if (transition_phase < TRANSITION_FLASH_PHASES) {
 			set_bluetooth_brightness((transition_phase % 2U) ?
 						0U : FADE_STEPS);
 			k_work_reschedule(&bluetooth_led_work,
 					  TRANSITION_FLASH_INTERVAL);
 		} else {
 			transition_flashing = false;
+			calibration_flashing = false;
 			apply_bluetooth_state();
 		}
 	} else if (initialized &&
@@ -164,7 +168,7 @@ int led_init(void)
 	if (ret < 0) {
 		return ret;
 	}
-	ret = configure_gpio_led(&rgb_green_led);
+	ret = pwm_is_ready_dt(&rgb_green_led) ? pwm_set_pulse_dt(&rgb_green_led, 0) : -ENODEV;
 	if (ret < 0) {
 		return ret;
 	}
@@ -198,6 +202,7 @@ void led_set_bluetooth_state(enum led_bluetooth_state state)
 
 	bluetooth_state = state;
 	if (connection_changed) {
+		calibration_flashing = false;
 		/* Start with ON, then alternate every 100 ms for three flashes.
 		 * A new connection/disconnection restarts the transition.
 		 */
@@ -217,12 +222,14 @@ void led_set_bluetooth_state(enum led_bluetooth_state state)
 	k_mutex_unlock(&led_mutex);
 }
 
-void led_set_battery_state(enum led_battery_state state)
-{
 #if HAS_BATTERY_RGB
+static enum led_battery_state battery_state, result_color;
+static unsigned int result_phases;
+
+static void apply_battery_color(enum led_battery_state state)
+{
 	bool red = false;
-	bool green = false;
-	bool blue = false;
+	uint8_t green = 0;
 
 	if (!initialized) {
 		return;
@@ -230,27 +237,106 @@ void led_set_battery_state(enum led_battery_state state)
 
 	switch (state) {
 	case LED_BATTERY_GOOD:
-		green = true;
+		green = FADE_STEPS;
 		break;
 	case LED_BATTERY_LOW:
 		red = true;
-		green = true;
+		green = FADE_STEPS;
 		break;
 	case LED_BATTERY_CRITICAL:
 		red = true;
 		break;
 	case LED_BATTERY_CHARGING:
-		blue = true;
+		/* A complete fade in and out takes three seconds at 60 ms per step. */
+		{
+			uint8_t phase = (k_uptime_get() / 60) % (2 * FADE_STEPS);
+			green = phase <= FADE_STEPS ? phase : 2 * FADE_STEPS - phase;
+		}
 		break;
+	case LED_BATTERY_CALIBRATED:
 	case LED_BATTERY_OFF:
 	default:
 		break;
 	}
 
-	k_mutex_lock(&led_mutex, K_FOREVER);
 	set_gpio(&rgb_red_led, red);
-	set_gpio(&rgb_green_led, green);
-	set_gpio(&rgb_blue_led, blue);
+	int err = pwm_set_pulse_dt(&rgb_green_led, rgb_green_led.period * green / FADE_STEPS);
+	if (err) { printk("Failed to update battery green PWM: %d\n", err); }
+	set_gpio(&rgb_blue_led, state == LED_BATTERY_CALIBRATED);
+}
+
+static void battery_led_tick(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(battery_led_work, battery_led_tick);
+
+static void battery_led_tick(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	k_mutex_lock(&led_mutex, K_FOREVER);
+	if (result_phases) {
+		result_phases--;
+		apply_battery_color(result_phases == 0 ? battery_state :
+				    (result_phases % 2 ? LED_BATTERY_OFF : result_color));
+	} else if (battery_state == LED_BATTERY_CHARGING) {
+		apply_battery_color(battery_state);
+	}
+	if (result_phases) {
+		k_work_reschedule(&battery_led_work, K_MSEC(160));
+	} else if (battery_state == LED_BATTERY_CHARGING) {
+		k_work_reschedule(&battery_led_work, FADE_UPDATE_INTERVAL);
+	}
+	k_mutex_unlock(&led_mutex);
+}
+#endif
+
+#if HAS_BATTERY_RGB
+static void flash_rgb(enum led_battery_state color)
+{
+	result_color = color;
+	result_phases = 7;
+	apply_battery_color(LED_BATTERY_OFF);
+	k_work_reschedule(&battery_led_work, K_MSEC(160));
+}
+#endif
+
+void led_flash_calibration(void)
+{
+	k_mutex_lock(&led_mutex, K_FOREVER);
+	transition_flashing = true;
+	/* Start with an off gap so the first pulse is visible when connected. */
+	transition_phase = 0;
+	set_bluetooth_brightness(0);
+	k_work_reschedule(&bluetooth_led_work, K_MSEC(160));
+	calibration_flashing = true;
+#if HAS_BATTERY_RGB
+	flash_rgb(LED_BATTERY_CALIBRATED);
+#endif
+	k_mutex_unlock(&led_mutex);
+}
+
+void led_flash_hardware_result(bool passed)
+{
+#if HAS_BATTERY_RGB
+	k_mutex_lock(&led_mutex, K_FOREVER);
+	flash_rgb(passed ? LED_BATTERY_GOOD : LED_BATTERY_CRITICAL);
+	k_mutex_unlock(&led_mutex);
+#else
+	ARG_UNUSED(passed);
+#endif
+}
+
+void led_set_battery_state(enum led_battery_state state)
+{
+#if HAS_BATTERY_RGB
+	k_mutex_lock(&led_mutex, K_FOREVER);
+	if (battery_state != state) {
+		battery_state = state;
+		if (!result_phases) {
+			apply_battery_color(state);
+			if (state == LED_BATTERY_CHARGING) {
+				k_work_reschedule(&battery_led_work, FADE_UPDATE_INTERVAL);
+			}
+		}
+	}
 	k_mutex_unlock(&led_mutex);
 #else
 	ARG_UNUSED(state);
@@ -261,9 +347,9 @@ void led_set_battery_level(uint8_t percentage, bool charging)
 {
 	if (charging) {
 		led_set_battery_state(LED_BATTERY_CHARGING);
-	} else if (percentage < 20U) {
+	} else if (percentage < 30U) {
 		led_set_battery_state(LED_BATTERY_CRITICAL);
-	} else if (percentage <= 50U) {
+	} else if (percentage < 70U) {
 		led_set_battery_state(LED_BATTERY_LOW);
 	} else {
 		led_set_battery_state(LED_BATTERY_GOOD);

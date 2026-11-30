@@ -10,6 +10,7 @@ project(MusicalBaton)
 
 target_sources(app PRIVATE
   src/main.c
+  src/hardware_check.c
   src/practice.c
   src/sensor.c
   src/conducting.c
@@ -17,6 +18,7 @@ target_sources(app PRIVATE
   src/device_name.c
   src/name_protocol.c
   src/button.c
+  src/battery.c
   src/led.c
 )
 

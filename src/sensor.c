@@ -153,3 +153,49 @@ int sensor_power_down(void)
     int gyro = i2c_reg_update_byte_dt(&imu_i2c, ctrl2_g, odr_mask, 0);
     return accel < 0 ? accel : gyro;
 }
+
+int sensor_check_hardware(void)
+{
+	/* LSM6DSOX WHO_AM_I, CTRL1_XL/CTRL2_G, STATUS_REG and OUTX_L_G. */
+	const uint8_t controls[] = {0x10, 0x11};
+	uint8_t saved[2], id, status, axes[12];
+	bool changed[2] = {false, false};
+	if (!i2c_is_ready_dt(&imu_i2c)) { return -ENODEV; }
+	int err = i2c_reg_read_byte_dt(&imu_i2c, 0x0f, &id);
+	if (err) { return err; }
+	if (id != 0x6c) { return -ENODEV; }
+
+	/* Wake only powered-down channels (52 Hz). Preserve the driver's
+	 * active settings and restore idle/off even if a later read fails. */
+	for (size_t i = 0; i < ARRAY_SIZE(controls); i++) {
+		err = i2c_reg_read_byte_dt(&imu_i2c, controls[i], &saved[i]);
+		if (err) { goto restore; }
+		if (!(saved[i] & 0xf0)) {
+			changed[i] = true;
+			err = i2c_reg_write_byte_dt(&imu_i2c, controls[i], saved[i] | 0x30);
+			if (err) { goto restore; }
+		}
+	}
+	/* Drain any prior sample, then wait for fresh gyro and accel data. */
+	err = i2c_burst_read_dt(&imu_i2c, 0x22, axes, sizeof(axes));
+	if (err) { goto restore; }
+	int64_t deadline = k_uptime_get() + 250;
+	do {
+		err = i2c_reg_read_byte_dt(&imu_i2c, 0x1e, &status);
+		if (err) { goto restore; }
+		if ((status & 3) == 3) {
+			err = i2c_burst_read_dt(&imu_i2c, 0x22, axes, sizeof(axes));
+			goto restore;
+		}
+		k_sleep(K_MSEC(2));
+	} while (k_uptime_get() < deadline);
+	err = -ETIMEDOUT;
+restore:
+	for (size_t i = 0; i < ARRAY_SIZE(controls); i++) {
+		if (changed[i]) {
+			int ret = i2c_reg_write_byte_dt(&imu_i2c, controls[i], saved[i]);
+			if (ret) { err = ret; }
+		}
+	}
+	return err;
+}
